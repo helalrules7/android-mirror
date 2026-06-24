@@ -15,10 +15,16 @@ pick the device from a numbered list.
 ## Features
 
 - 📇 **Self-building device database** — each successful connection is saved
-  (serial, model, MAC, last IP, timestamp) under
+  (serial, model, MAC history, IP history, timestamp) under
   `~/.cache/android-auto-connect/devices.tsv`. Pick a saved device by number.
+- 🧭 **Remembers a phone across locations** — the same phone (matched by its
+  hardware **serial**) keeps a **history of IPs and MACs**, so when you move to
+  a different Wi-Fi the new address is added automatically and all known
+  addresses are tried on the next connect.
 - 🔎 **Multiple discovery methods**
-  - Saved device (last-known IP → MAC → serial scan)
+  - Saved device (tries every known IP → every known MAC → serial scan)
+  - Connect via **USB cable** (auto-switches to wireless so you can unplug)
+  - Connect by **IP address** directly
   - Search by **model pattern**
   - Connect by **MAC address**
   - Scan for **any** device with wireless debugging / scrcpy enabled
@@ -28,6 +34,8 @@ pick the device from a numbered list.
   `nmap`) via Homebrew, with confirmation.
 - 🟥 **Clear guidance** — if nothing is found, a red box tells you exactly what
   to enable (Wireless Debugging) or to accept the authorization prompt.
+- 🔁 **Stays in the menu** — any failure returns you to the main menu instead of
+  quitting; close scrcpy to come back and pick another device.
 - 🤖 **Non-interactive mode** — when run without a terminal (e.g. cron), it
   auto-selects a known device / `TARGET_MAC` / model pattern.
 
@@ -77,8 +85,10 @@ You'll see a menu like:
 
 ```
 == Saved devices ==
-  1) motorola motorola edge 50 fusion  last: 192.168.1.103  seen: 2026-06-23 10:58
+  1) motorola edge 50 fusion       ip: 10.0.0.50 (+2 more)     seen: 2026-06-24 13:55
   ---
+  u) Connect via USB cable
+  i) Connect by IP address directly
   p) Search by model pattern
   m) Connect by MAC address
   s) Scan for ANY device (wireless debugging / scrcpy)
@@ -86,15 +96,20 @@ You'll see a menu like:
 Select [1]:
 ```
 
-- **A number** → connect to that saved device (tries last IP, then MAC, then a
-  serial-verified scan).
+- **A number** → connect to that saved device (tries every known IP, then every
+  known MAC, then a serial-verified scan). `(+N more)` shows how many additional
+  addresses are remembered for that phone.
+- **`u`** → connect with a USB cable. If the phone is on Wi-Fi, it enables
+  wireless adb and switches over so you can unplug; otherwise it mirrors over USB.
+- **`i`** → type the phone's IP address directly.
 - **`p`** → enter a model pattern (default `motorola|edge`) and scan.
 - **`m`** → enter the phone's MAC address.
 - **`s`** → scan and list every adb-enabled device, then pick one.
 - **`q`** → quit.
 
-First run has no saved devices — use **`s`** to scan; once connected, the device
-is saved for next time.
+First run has no saved devices — plug in via **`u`**, or use **`s`** to scan;
+once connected, the device is saved for next time. Any error just drops you back
+to this menu, and closing scrcpy returns here too.
 
 ---
 
@@ -108,6 +123,7 @@ Edit the variables at the top of `android-auto-connect.sh`:
 | `TARGET_MAC` | *(empty)* | Optional MAC to match in non-interactive mode (e.g. `ce:a7:f3:04:44:ee`). |
 | `ADB_PORT` | `5555` | adb-over-network port. |
 | `DB_DIR` / `DB_FILE` | `~/.cache/android-auto-connect/` | Where the device database lives. |
+| `DB_MAX_IPS` | `10` | Max past IPs/MACs remembered per phone. |
 
 ---
 
@@ -136,7 +152,9 @@ are unreliable. Instead this script:
    ping/ARP discovery probes.
 2. For each candidate, connects with `adb` and reads
    `ro.serialno` / `ro.product.*` to **confirm identity** and authorization.
-3. Caches the result so future runs are instant when the IP hasn't changed.
+3. Caches the result so future runs are instant when the IP hasn't changed —
+   and appends new IPs to the phone's history, so changing networks/locations
+   never loses the device.
 
 ---
 
@@ -165,6 +183,9 @@ are unreliable. Instead this script:
 
 - MAC matching is reliable **per Wi-Fi network** — modern Android randomizes its
   MAC per SSID, so the value is stable on a given network but differs across
-  networks. Identity is therefore primarily verified by **serial**.
-- The database is a plain TSV file; delete a line to forget a device, or delete
-  the whole file to reset.
+  networks. Identity is therefore primarily verified by **serial**, and the
+  database keeps a **list** of MACs/IPs per phone (newest first, capped by
+  `DB_MAX_IPS`, default 10).
+- The database is a plain TSV file with one row per phone:
+  `serial⇥model⇥macs⇥ips⇥last_seen` (macs/ips are comma-separated histories).
+  Delete a row to forget a device, or delete the whole file to reset.

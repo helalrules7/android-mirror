@@ -23,7 +23,8 @@ TARGET_MAC=""                            # optional MAC for non-interactive runs
 ADB_PORT="5555"                          # adb-over-network port
 
 DB_DIR="${HOME}/.cache/android-auto-connect"
-DB_FILE="${DB_DIR}/devices.tsv"          # serial \t model \t mac \t last_ip \t last_seen
+DB_FILE="${DB_DIR}/devices.tsv"          # serial \t model \t macs \t ips \t last_seen
+DB_MAX_IPS=10                            # how many past IPs/MACs to remember per device
 
 # Simple colored output (auto-disabled when stdout is not a terminal)
 if [[ -t 1 ]]; then
@@ -161,15 +162,32 @@ detect_network() {
 }
 
 # ----------------------------- Device database -----------------------------
+# Prepend a value to a comma-separated list: newest first, de-duplicated, capped.
+csv_prepend() {
+  local val="$1" csv="$2" cap="${3:-$DB_MAX_IPS}" out x
+  [[ -z "$val" ]] && { printf '%s' "$csv"; return; }
+  out="$val"
+  for x in $(printf '%s' "$csv" | tr ',' ' '); do
+    [[ -z "$x" || "$x" == "$val" ]] && continue
+    out="${out},${x}"
+  done
+  printf '%s' "$out" | awk -F, -v n="$cap" '{m=NF<n?NF:n; for(i=1;i<=m;i++) printf (i>1?",":"") $i}'
+}
+
+# Insert/update a device (keyed by serial). Keeps a HISTORY of IPs and MACs so
+# the same phone is found across different networks/locations.
 db_upsert() {
-  local serial="$1" model="$2" mac="$3" ip="$4" seen tmp
+  local serial="$1" model="$2" mac="$3" ip="$4" seen tmp oldline macs ips
   [[ -z "$serial" ]] && return 0
   seen="$(date '+%Y-%m-%d %H:%M')"
   mkdir -p "$DB_DIR" 2>/dev/null || true
   touch "$DB_FILE"
+  oldline="$(awk -F'\t' -v s="$serial" '$1==s{print; exit}' "$DB_FILE")"
+  macs="$(csv_prepend "$mac" "$(printf '%s' "$oldline" | cut -f3)")"
+  ips="$(csv_prepend "$ip"  "$(printf '%s' "$oldline" | cut -f4)")"
   tmp="${DB_FILE}.tmp.$$"
   awk -F'\t' -v s="$serial" 'NF && $1!=s' "$DB_FILE" > "$tmp" 2>/dev/null || true
-  printf '%s\t%s\t%s\t%s\t%s\n' "$serial" "$model" "$mac" "$ip" "$seen" >> "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$serial" "$model" "$macs" "$ips" "$seen" >> "$tmp"
   mv "$tmp" "$DB_FILE"
 }
 
@@ -225,7 +243,7 @@ scan_and_pick() {
   log "Scanning $SUBNET_CIDR for adb-enabled devices..."
   local SCAN=() MATCH=()
   while IFS= read -r l; do [[ -n "$l" ]] && SCAN+=("$l"); done < <(scan_adb_hosts)
-  [[ "${#SCAN[@]}" -eq 0 ]] && { warn "No host has the adb port open."; return 1; }
+  [[ "${#SCAN[@]}" -eq 0 ]] && { no_device_message; return 1; }
 
   for l in "${SCAN[@]}"; do
     status="$(printf '%s' "$l" | cut -f2)"
@@ -236,7 +254,7 @@ scan_and_pick() {
   done
 
   if [[ "${#MATCH[@]}" -eq 0 ]]; then
-    warn "No authorized device matched '$pat'."
+    no_device_message
     return 1
   fi
   if [[ "${#MATCH[@]}" -eq 1 ]]; then
@@ -260,23 +278,31 @@ scan_and_pick() {
 }
 
 resolve_known() {
-  local rec="$1" serial model mac last_ip l status sip ss
+  local rec="$1" serial model macs ips ip mac l status sip ss
   serial="$(printf '%s' "$rec" | cut -f1)"
   model="$(printf '%s' "$rec" | cut -f2)"
-  mac="$(printf '%s' "$rec" | cut -f3)"
-  last_ip="$(printf '%s' "$rec" | cut -f4)"
+  macs="$(printf '%s' "$rec" | cut -f3)"
+  ips="$(printf '%s' "$rec" | cut -f4)"
   UNAUTH_HOSTS=()
   log "Locating '$model'..."
 
-  if is_valid_ipv4 "$last_ip" && [[ "$(ip_state "$last_ip")" == "device" ]] \
-     && [[ "$(ip_serial "$last_ip")" == "$serial" ]]; then
-    FOUND_IP="$last_ip"; ok "Still at $last_ip"; return 0
-  fi
+  # Try every remembered IP (newest first) — covers multiple networks/locations.
+  for ip in $(printf '%s' "$ips" | tr ',' ' '); do
+    is_valid_ipv4 "$ip" || continue
+    log "  trying IP $ip ..."
+    if [[ "$(ip_state "$ip")" == "device" ]] && [[ "$(ip_serial "$ip")" == "$serial" ]]; then
+      FOUND_IP="$ip"; ok "Found at $ip"; return 0
+    fi
+  done
 
-  if [[ -n "$mac" ]] && find_ip_by_mac "$mac" \
-     && [[ "$(ip_state "$FOUND_IP")" == "device" ]] && [[ "$(ip_serial "$FOUND_IP")" == "$serial" ]]; then
-    ok "Found by MAC at $FOUND_IP"; return 0
-  fi
+  # Try every remembered MAC.
+  for mac in $(printf '%s' "$macs" | tr ',' ' '); do
+    [[ -z "$mac" ]] && continue
+    if find_ip_by_mac "$mac" \
+       && [[ "$(ip_state "$FOUND_IP")" == "device" ]] && [[ "$(ip_serial "$FOUND_IP")" == "$serial" ]]; then
+      ok "Found by MAC at $FOUND_IP"; return 0
+    fi
+  done
 
   log "  scanning to locate by serial..."
   while IFS= read -r l; do
@@ -289,26 +315,97 @@ resolve_known() {
   done < <(scan_adb_hosts)
 
   warn "Could not locate '$model' on this network."
+  no_device_message
   return 1
+}
+
+# Read the phone's Wi-Fi IPv4 (over an existing adb connection). Empty if none.
+adb_wifi_ip() {
+  adb -s "$1" shell ip -f inet addr show wlan0 2>/dev/null \
+    | awk '/inet /{print $2}' | cut -d/ -f1 | tr -d '\r' | head -1
+}
+
+# Connect via a USB cable. If the phone is on Wi-Fi, switch to wireless adb so
+# the cable can be unplugged; otherwise mirror over USB directly.
+# Sets FOUND_IP (wireless) or USB_SERIAL (cable). Returns 1 on failure.
+connect_via_usb() {
+  USB_SERIAL=""
+  adb start-server >/dev/null 2>&1 || true
+
+  local l serial state usb=() pick c wifi
+  while IFS= read -r l; do
+    serial="$(printf '%s' "$l" | awk '{print $1}')"
+    state="$(printf '%s' "$l" | awk '{print $2}')"
+    [[ -z "$serial" || "$state" != "device" ]] && continue
+    case "$serial" in *:*) continue ;; esac      # skip wireless (ip:port) entries
+    usb+=("$serial")
+  done < <(adb devices | sed '1d')
+
+  if [[ "${#usb[@]}" -eq 0 ]]; then
+    red_box "No USB device detected." \
+            "Plug the phone in with a USB cable, and on the phone" \
+            "ACCEPT the 'Allow USB debugging' prompt, then try again."
+    return 1
+  fi
+
+  pick="${usb[0]}"
+  if [[ "${#usb[@]}" -gt 1 ]]; then
+    echo "USB devices:"; local i=0
+    while [[ "$i" -lt "${#usb[@]}" ]]; do
+      printf '  %d) %s (%s)\n' "$((i+1))" "${usb[$i]}" \
+        "$(adb -s "${usb[$i]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
+      i=$((i+1))
+    done
+    printf 'Select [1]: '; read -r c || true; [[ -z "${c:-}" ]] && c=1
+    if printf '%s' "$c" | grep -qE '^[0-9]+$' && [[ "$c" -ge 1 && "$c" -le "${#usb[@]}" ]]; then
+      pick="${usb[$((c-1))]}"
+    else warn "Invalid choice."; return 1; fi
+  fi
+  ok "USB device: $pick"
+
+  # Try to move to wireless so the cable becomes optional.
+  wifi="$(adb_wifi_ip "$pick")"
+  if is_valid_ipv4 "$wifi"; then
+    log "Phone Wi-Fi IP is $wifi — enabling wireless adb (tcpip $ADB_PORT)..."
+    adb -s "$pick" tcpip "$ADB_PORT" >/dev/null 2>&1 || true
+    sleep 2
+    if adb connect "${wifi}:${ADB_PORT}" 2>&1 | grep -qiE 'connected to|already connected'; then
+      FOUND_IP="$wifi"
+      ok "Switched to wireless at $wifi — you can unplug the USB cable now."
+      return 0
+    fi
+    warn "Wireless switch failed; mirroring over the USB cable instead."
+  else
+    warn "Phone has no Wi-Fi IP; mirroring over the USB cable."
+  fi
+
+  USB_SERIAL="$pick"
+  return 0
 }
 
 # ----------------------------- Selection -----------------------------
 interactive_select() {
   db_load
-  local n="${#DB_REC[@]}" i=0 rec model last_ip seen def choice p mc
+  local n="${#DB_REC[@]}" i=0 rec model last_ip seen def choice p mc inip
 
   echo
   printf '%s== Saved devices ==%s\n' "$C_INFO" "$C_RST"
   [[ "$n" -eq 0 ]] && echo "  (none yet — your first connection will be saved here)"
+  local ips first_ip extra
   while [[ "$i" -lt "$n" ]]; do
     rec="${DB_REC[$i]}"
     model="$(printf '%s' "$rec" | cut -f2)"
-    last_ip="$(printf '%s' "$rec" | cut -f4)"
+    ips="$(printf '%s' "$rec" | cut -f4)"
     seen="$(printf '%s' "$rec" | cut -f5)"
-    printf '  %d) %-28s  last: %-15s  seen: %s\n' "$((i+1))" "$model" "$last_ip" "$seen"
+    first_ip="${ips%%,*}"
+    extra="$(printf '%s' "$ips" | awk -F, '{print NF-1}')"
+    [[ "${extra:-0}" -gt 0 ]] && first_ip="${first_ip} (+${extra} more)"
+    printf '  %d) %-28s  ip: %-22s  seen: %s\n' "$((i+1))" "$model" "$first_ip" "$seen"
     i=$((i+1))
   done
   echo "  ---"
+  echo "  u) Connect via USB cable"
+  echo "  i) Connect by IP address directly"
   echo "  p) Search by model pattern"
   echo "  m) Connect by MAC address"
   echo "  s) Scan for ANY device (wireless debugging / scrcpy)"
@@ -319,6 +416,10 @@ interactive_select() {
 
   case "$choice" in
     q|Q) exit 0 ;;
+    u|U) connect_via_usb ;;
+    i|I) printf 'IP address: '; read -r inip || true
+         if is_valid_ipv4 "${inip:-}"; then FOUND_IP="$inip"; ok "Using $FOUND_IP"; return 0
+         else warn "Invalid IP address: '${inip:-}'"; return 1; fi ;;
     p|P) printf 'Model pattern [%s]: ' "$MODEL_MATCH"; read -r p || true
          [[ -z "${p:-}" ]] && p="$MODEL_MATCH"; scan_and_pick "$p" ;;
     m|M) printf 'MAC address: '; read -r mc || true; [[ -z "${mc:-}" ]] && return 1
@@ -334,50 +435,67 @@ interactive_select() {
 auto_select() {
   FOUND_IP=""
   db_load
-  local rec serial last_ip
+  local rec serial ips ip
   for rec in "${DB_REC[@]:-}"; do
     [[ -z "$rec" ]] && continue
-    serial="$(printf '%s' "$rec" | cut -f1)"; last_ip="$(printf '%s' "$rec" | cut -f4)"
-    is_valid_ipv4 "$last_ip" || continue
-    if [[ "$(ip_state "$last_ip")" == "device" ]] && [[ "$(ip_serial "$last_ip")" == "$serial" ]]; then
-      FOUND_IP="$last_ip"; ok "Found known device at $last_ip"; return 0
-    fi
+    serial="$(printf '%s' "$rec" | cut -f1)"; ips="$(printf '%s' "$rec" | cut -f4)"
+    for ip in $(printf '%s' "$ips" | tr ',' ' '); do
+      is_valid_ipv4 "$ip" || continue
+      if [[ "$(ip_state "$ip")" == "device" ]] && [[ "$(ip_serial "$ip")" == "$serial" ]]; then
+        FOUND_IP="$ip"; ok "Found known device at $ip"; return 0
+      fi
+    done
   done
   [[ -n "${TARGET_MAC:-}" ]] && find_ip_by_mac "$TARGET_MAC" && return 0
   scan_and_pick "$MODEL_MATCH"
 }
 
 # ----------------------------- Connect and mirror -----------------------------
-connect_and_mirror() {
-  local ip="$1" out serial model mac
-  is_valid_ipv4 "$ip" || die "Invalid IP address: $ip"
+# Mirror an adb target (either "ip:port" for wireless, or a USB serial).
+# Returns non-zero on any failure so the caller can go back to the menu.
+mirror_target() {
+  local target="$1" wireless="$2" out state serial model mac ip kind
+  kind="$([[ "$wireless" == "1" ]] && echo wireless || echo USB)"
 
-  log "Connecting to ${ip}:${ADB_PORT} ..."
-  out="$(adb connect "${ip}:${ADB_PORT}" 2>&1)" || true
-  printf '    %s\n' "$out"
-  printf '%s' "$out" | grep -qiE 'connected to|already connected' \
-    || die "adb connection failed. Ensure Wireless Debugging is ON and the phone is on this network."
+  if [[ "$wireless" == "1" ]]; then
+    log "Connecting to $target ..."
+    out="$(adb connect "$target" 2>&1)" || true
+    printf '    %s\n' "$out"
+    if ! printf '%s' "$out" | grep -qiE 'connected to|already connected'; then
+      warn "adb connection failed for $target."
+      return 1
+    fi
+  fi
 
-  # Verify the device is actually authorized / ready for scrcpy.
-  if ! is_scrcpy_ready "$ip"; then
-    red_box "Device at $ip is reachable but NOT ready for scrcpy." \
-            "adb state: $(ip_state "$ip") (unauthorized or offline)." \
+  # Verify the device is authorized / ready for scrcpy.
+  state="$(adb -s "$target" get-state 2>/dev/null | tr -d '\r')"
+  if [[ "$state" != "device" ]] || ! adb -s "$target" shell true >/dev/null 2>&1; then
+    red_box "Device '$target' is NOT ready for scrcpy." \
+            "adb state: ${state:-offline} (unauthorized or offline)." \
             "" \
-            "On the phone, accept the 'Allow wireless debugging' prompt" \
-            "(Developer options > Wireless debugging), then run again."
-    die "Device not authorized for scrcpy."
+            "On the phone, accept the debugging authorization prompt," \
+            "then choose it again from the menu."
+    return 1
   fi
   ok "Device is authorized and scrcpy-ready."
 
-  serial="$(ip_serial "$ip")"
+  # Save / refresh the device in the database.
+  serial="$(adb -s "$target" shell getprop ro.serialno 2>/dev/null | tr -d '\r')"
   if [[ -n "$serial" ]]; then
-    model="$(ip_model "$ip")"; mac="$(get_ip_mac "$ip")"
+    model="$(adb -s "$target" shell getprop ro.product.manufacturer 2>/dev/null | tr -d '\r') $(adb -s "$target" shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
+    if [[ "$wireless" == "1" ]]; then
+      ip="${target%:*}"; mac="$(get_ip_mac "$ip")"
+    else
+      ip="$(adb_wifi_ip "$target")"; is_valid_ipv4 "$ip" || ip=""
+      mac=""; [[ -n "$ip" ]] && mac="$(get_ip_mac "$ip")"
+    fi
     db_upsert "$serial" "$model" "$mac" "$ip"
     ok "Saved '$model' to the device list."
   fi
 
-  log "Launching scrcpy ..."
-  exec scrcpy --serial "${ip}:${ADB_PORT}"
+  log "Launching scrcpy ($kind) ... close its window to return to the menu."
+  scrcpy --serial "$target" || warn "scrcpy exited with an error."
+  return 0
 }
 
 # Red box shown when no device could be selected/found.
@@ -402,25 +520,40 @@ no_device_message() {
 }
 
 # ----------------------------- main -----------------------------
-main() {
-  ensure_deps
-  detect_network
+# Run one round: select a target and mirror it. Returns non-zero on any problem
+# (so the interactive loop can simply continue back to the menu).
+run_once() {
+  FOUND_IP=""; USB_SERIAL=""; UNAUTH_HOSTS=()
 
-  FOUND_IP=""
-  UNAUTH_HOSTS=()
   if [[ -t 0 && -t 1 ]]; then
-    interactive_select || true
+    # Handlers (scan/resolve/usb) already report their own failures.
+    interactive_select || return 1
   else
     auto_select || true
   fi
 
-  if [[ -z "${FOUND_IP:-}" ]]; then
-    no_device_message
-    exit 1
+  if [[ -n "${USB_SERIAL:-}" ]]; then
+    mirror_target "$USB_SERIAL" 0
+  elif [[ -n "${FOUND_IP:-}" ]]; then
+    mirror_target "${FOUND_IP}:${ADB_PORT}" 1
+  else
+    return 1
   fi
+}
 
-  ok "Device IP: $FOUND_IP"
-  connect_and_mirror "$FOUND_IP"
+main() {
+  ensure_deps
+  detect_network
+
+  if [[ -t 0 && -t 1 ]]; then
+    # Interactive: never exit on error — always fall back to the menu.
+    while true; do
+      run_once || warn "Back to the main menu."
+      echo
+    done
+  else
+    run_once || exit 1
+  fi
 }
 
 main "$@"
