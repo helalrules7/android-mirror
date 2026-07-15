@@ -36,6 +36,9 @@ pick the device from a numbered list.
   to enable (Wireless Debugging) or to accept the authorization prompt.
 - 🔁 **Stays in the menu** — any failure returns you to the main menu instead of
   quitting; close scrcpy to come back and pick another device.
+- 🎛️ **Configurable scrcpy** — set resolution (`--max-size`), bitrate, and any
+  extra flags from the settings block; the bitrate flag name is auto-detected.
+- 🗑️ **Manage the list** — forget a saved device from the menu (`d`).
 - 🤖 **Non-interactive mode** — when run without a terminal (e.g. cron), it
   auto-selects a known device / `TARGET_MAC` / model pattern.
 
@@ -75,10 +78,10 @@ wirelessly.
 
 ```bash
 # make it executable (first time only)
-chmod +x android-auto-connect.sh
+chmod +x con.sh
 
 # run it
-./android-auto-connect.sh
+./con.sh
 ```
 
 You'll see a menu like:
@@ -92,6 +95,7 @@ You'll see a menu like:
   p) Search by model pattern
   m) Connect by MAC address
   s) Scan for ANY device (wireless debugging / scrcpy)
+  d) Forget a saved device
   q) Quit
 Select [1]:
 ```
@@ -105,6 +109,7 @@ Select [1]:
 - **`p`** → enter a model pattern (default `motorola|edge`) and scan.
 - **`m`** → enter the phone's MAC address.
 - **`s`** → scan and list every adb-enabled device, then pick one.
+- **`d`** → forget a saved device (removes its row from the database).
 - **`q`** → quit.
 
 First run has no saved devices — plug in via **`u`**, or use **`s`** to scan;
@@ -115,7 +120,7 @@ to this menu, and closing scrcpy returns here too.
 
 ## Configuration
 
-Edit the variables at the top of `android-auto-connect.sh`:
+Edit the variables at the top of `con.sh`:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -124,6 +129,12 @@ Edit the variables at the top of `android-auto-connect.sh`:
 | `ADB_PORT` | `5555` | adb-over-network port. |
 | `DB_DIR` / `DB_FILE` | `~/.cache/android-auto-connect/` | Where the device database lives. |
 | `DB_MAX_IPS` | `10` | Max past IPs/MACs remembered per phone. |
+| `SCRCPY_MAX_SIZE` | *(empty)* | Limit resolution, e.g. `1024` → `--max-size 1024`. |
+| `SCRCPY_BIT_RATE` | *(empty)* | Video bitrate, e.g. `8M` → `--video-bit-rate 8M`. |
+| `SCRCPY_EXTRA_ARGS` | *(empty)* | Any extra scrcpy flags, e.g. `--turn-screen-off --stay-awake`. |
+
+> The bitrate flag name is detected automatically (`--video-bit-rate` on
+> scrcpy 2.0+, `--bit-rate` on older versions).
 
 ---
 
@@ -132,7 +143,7 @@ Edit the variables at the top of `android-auto-connect.sh`:
 To run it from anywhere as `android-mirror-auto`:
 
 ```bash
-sudo cp android-auto-connect.sh /usr/local/bin/android-mirror-auto
+sudo cp con.sh /usr/local/bin/android-mirror-auto
 sudo chmod +x /usr/local/bin/android-mirror-auto
 
 # then simply:
@@ -189,3 +200,4 @@ are unreliable. Instead this script:
 - The database is a plain TSV file with one row per phone:
   `serial⇥model⇥macs⇥ips⇥last_seen` (macs/ips are comma-separated histories).
   Delete a row to forget a device, or delete the whole file to reset.
+

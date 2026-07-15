@@ -22,6 +22,11 @@ MODEL_MATCH="motorola|edge"              # default pattern for "search by patter
 TARGET_MAC=""                            # optional MAC for non-interactive runs
 ADB_PORT="5555"                          # adb-over-network port
 
+# scrcpy display options — leave empty to use scrcpy's own defaults.
+SCRCPY_MAX_SIZE=""                       # limit resolution, e.g. 1024  (--max-size)
+SCRCPY_BIT_RATE=""                       # video bitrate, e.g. 8M       (--video-bit-rate)
+SCRCPY_EXTRA_ARGS=""                     # any extra flags, e.g. "--turn-screen-off --stay-awake"
+
 DB_DIR="${HOME}/.cache/android-auto-connect"
 DB_FILE="${DB_DIR}/devices.tsv"          # serial \t model \t macs \t ips \t last_seen
 DB_MAX_IPS=10                            # how many past IPs/MACs to remember per device
@@ -188,6 +193,15 @@ db_upsert() {
   tmp="${DB_FILE}.tmp.$$"
   awk -F'\t' -v s="$serial" 'NF && $1!=s' "$DB_FILE" > "$tmp" 2>/dev/null || true
   printf '%s\t%s\t%s\t%s\t%s\n' "$serial" "$model" "$macs" "$ips" "$seen" >> "$tmp"
+  mv "$tmp" "$DB_FILE"
+}
+
+# Remove a device (by serial) from the database.
+db_delete() {
+  local serial="$1" tmp
+  [[ -z "$serial" || ! -f "$DB_FILE" ]] && return 0
+  tmp="${DB_FILE}.tmp.$$"
+  awk -F'\t' -v s="$serial" 'NF && $1!=s' "$DB_FILE" > "$tmp" 2>/dev/null || true
   mv "$tmp" "$DB_FILE"
 }
 
@@ -386,7 +400,7 @@ connect_via_usb() {
 # ----------------------------- Selection -----------------------------
 interactive_select() {
   db_load
-  local n="${#DB_REC[@]}" i=0 rec model last_ip seen def choice p mc inip
+  local n="${#DB_REC[@]}" i=0 rec model last_ip seen def choice p mc inip dn drec dserial dmodel
 
   echo
   printf '%s== Saved devices ==%s\n' "$C_INFO" "$C_RST"
@@ -409,6 +423,7 @@ interactive_select() {
   echo "  p) Search by model pattern"
   echo "  m) Connect by MAC address"
   echo "  s) Scan for ANY device (wireless debugging / scrcpy)"
+  echo "  d) Forget a saved device"
   echo "  q) Quit"
 
   def="s"; [[ "$n" -ge 1 ]] && def="1"
@@ -426,6 +441,14 @@ interactive_select() {
          if find_ip_by_mac "$mc"; then ok "Found at $FOUND_IP"; return 0
          else warn "MAC not found on this network."; return 1; fi ;;
     s|S) scan_and_pick ".*" ;;
+    d|D) if [[ "$n" -eq 0 ]]; then warn "No saved devices to delete."; return 1; fi
+         printf 'Forget which number? '; read -r dn || true
+         if printf '%s' "${dn:-}" | grep -qE '^[0-9]+$' && [[ "$dn" -ge 1 && "$dn" -le "$n" ]]; then
+           drec="${DB_REC[$((dn-1))]}"
+           dserial="$(printf '%s' "$drec" | cut -f1)"; dmodel="$(printf '%s' "$drec" | cut -f2)"
+           db_delete "$dserial"; ok "Removed '$dmodel' from the device list."
+         else warn "Invalid number."; fi
+         return 1 ;;
     *)   if printf '%s' "$choice" | grep -qE '^[0-9]+$' && [[ "$choice" -ge 1 && "$choice" -le "$n" ]]; then
            resolve_known "${DB_REC[$((choice-1))]}"
          else warn "Invalid choice."; return 1; fi ;;
@@ -494,7 +517,19 @@ mirror_target() {
   fi
 
   log "Launching scrcpy ($kind) ... close its window to return to the menu."
-  scrcpy --serial "$target" || warn "scrcpy exited with an error."
+  local -a sc_args=(--serial "$target")
+  [[ -n "$SCRCPY_MAX_SIZE" ]] && sc_args+=(--max-size "$SCRCPY_MAX_SIZE")
+  if [[ -n "$SCRCPY_BIT_RATE" ]]; then
+    # Flag name changed in scrcpy 2.0 (--bit-rate -> --video-bit-rate).
+    if scrcpy --help 2>&1 | grep -q -- '--video-bit-rate'; then
+      sc_args+=(--video-bit-rate "$SCRCPY_BIT_RATE")
+    else
+      sc_args+=(--bit-rate "$SCRCPY_BIT_RATE")
+    fi
+  fi
+  # shellcheck disable=SC2206  # intentional word-splitting for extra flags
+  [[ -n "$SCRCPY_EXTRA_ARGS" ]] && sc_args+=($SCRCPY_EXTRA_ARGS)
+  scrcpy "${sc_args[@]}" || warn "scrcpy exited with an error."
   return 0
 }
 
